@@ -34,6 +34,8 @@ from tools.convert import (
     ModelMiniMaxMusic3TextEncoder,
     ModelFlux3,
     ModelFibo2,
+    ModelIdeogram,
+    ModelIdeogram46,
     ModelLumina2,
     ModelMOSSImage,
     ModelQwen3,
@@ -5863,6 +5865,168 @@ class Q1CRXLQuantizationTests(unittest.TestCase):
             layer._fused_weight.to(dtype=x.dtype),
         )
         torch.testing.assert_close(fused, expected_fused, atol=2e-4, rtol=2e-4)
+
+
+class Ideogram46ConversionTests(unittest.TestCase):
+    @staticmethod
+    def _source_state_dict():
+        """Scaled-down Ideogram 4.6 layout (verified against the 4.6 release
+        header): single-stream blocks with fused attention qkv, SwiGLU
+        feed_forward, per-block adaln_modulation, plus the 4.6-only
+        ref_latent_proj / reference_latent_indicator tensors."""
+        dtype = torch.bfloat16
+        dim = 512
+        ffn_dim = 1024
+        adaln_dim = 256
+        llm_dim = 1536
+        return {
+            "t_embedding.mlp_in.weight": torch.randn((dim, dim), dtype=dtype),
+            "t_embedding.mlp_in.bias": torch.randn((dim,), dtype=dtype),
+            "t_embedding.mlp_out.weight": torch.randn((dim, dim), dtype=dtype),
+            "t_embedding.mlp_out.bias": torch.randn((dim,), dtype=dtype),
+            "adaln_proj.weight": torch.randn((adaln_dim, dim), dtype=dtype),
+            "adaln_proj.bias": torch.randn((adaln_dim,), dtype=dtype),
+            "embed_image_indicator.weight": torch.randn((2, dim), dtype=dtype),
+            "reference_latent_indicator.weight": torch.randn((2, dim), dtype=dtype),
+            "input_proj.weight": torch.randn((dim, 128), dtype=dtype),
+            "input_proj.bias": torch.randn((dim,), dtype=dtype),
+            "llm_cond_norm.weight": torch.ones(llm_dim, dtype=dtype),
+            "llm_cond_proj.weight": torch.randn((dim, llm_dim), dtype=dtype),
+            "llm_cond_proj.bias": torch.randn((dim,), dtype=dtype),
+            "ref_latent_proj.weight": torch.randn((dim, 256), dtype=dtype),
+            "ref_latent_proj.bias": torch.randn((dim,), dtype=dtype),
+            "layers.0.attention.qkv.weight": torch.randn((3 * dim, dim), dtype=dtype),
+            "layers.0.attention.o.weight": torch.randn((dim, dim), dtype=dtype),
+            "layers.0.attention.norm_q.weight": torch.ones(64, dtype=dtype),
+            "layers.0.attention.norm_k.weight": torch.ones(64, dtype=dtype),
+            "layers.0.attention_norm1.weight": torch.ones(dim, dtype=dtype),
+            "layers.0.attention_norm2.weight": torch.ones(dim, dtype=dtype),
+            "layers.0.ffn_norm1.weight": torch.ones(dim, dtype=dtype),
+            "layers.0.ffn_norm2.weight": torch.ones(dim, dtype=dtype),
+            "layers.0.adaln_modulation.weight": torch.randn((4 * dim, adaln_dim), dtype=dtype),
+            "layers.0.adaln_modulation.bias": torch.randn((4 * dim,), dtype=dtype),
+            "layers.0.feed_forward.w1.weight": torch.randn((ffn_dim, dim), dtype=dtype),
+            "layers.0.feed_forward.w2.weight": torch.randn((dim, ffn_dim), dtype=dtype),
+            "layers.0.feed_forward.w3.weight": torch.randn((ffn_dim, dim), dtype=dtype),
+            "final_layer.adaln_modulation.weight": torch.randn((dim, adaln_dim), dtype=dtype),
+            "final_layer.adaln_modulation.bias": torch.randn((dim,), dtype=dtype),
+            "final_layer.linear.weight": torch.randn((128, dim), dtype=dtype),
+            "final_layer.linear.bias": torch.randn((128,), dtype=dtype),
+        }
+
+    def test_detects_ideogram46_from_reference_keys(self):
+        model_arch = detect_arch(self._source_state_dict())
+
+        self.assertIsInstance(model_arch, ModelIdeogram46)
+        self.assertEqual(model_arch.arch, "ideogram46")
+
+    def test_ideogram4_without_reference_keys_still_detects_as_ideogram(self):
+        state_dict = self._source_state_dict()
+        del state_dict["ref_latent_proj.weight"]
+        del state_dict["ref_latent_proj.bias"]
+        del state_dict["reference_latent_indicator.weight"]
+
+        model_arch = detect_arch(state_dict)
+
+        self.assertIsInstance(model_arch, ModelIdeogram)
+        self.assertEqual(model_arch.arch, "ideogram")
+
+    def test_comfyui_detects_ideogram46_runtime_config(self):
+        import comfy.model_detection
+
+        config = comfy.model_detection.detect_unet_config(self._source_state_dict(), "")
+
+        self.assertEqual(config["image_model"], "ideogram4")
+        self.assertEqual(config["ref_in_channels"], 512)
+        self.assertEqual(config["in_channels"], 128)
+
+    def test_q4_k_m_conversion_writes_architecture_and_protects_conditioning(self):
+        state_dict = self._source_state_dict()
+        with TemporaryDirectory() as temp_dir:
+            output_path = Path(temp_dir) / "ideogram46-Q4_K_M.gguf"
+            converted_path, model_arch = convert_state_dict(
+                state_dict, str(output_path), quant_type_name="Q4_K_M"
+            )
+
+            reader = gguf.GGUFReader(converted_path)
+            tensor_types = {tensor.name: tensor.tensor_type for tensor in reader.tensors}
+            architecture = reader.get_field("general.architecture").contents()
+            reader.tensors.clear()
+            reader.fields.clear()
+            reader.data._mmap.close()
+            del reader
+
+            loader = load_gguf_loader()
+            for dynamic in (False, True):
+                loaded, extra = loader.gguf_sd_loader(
+                    converted_path,
+                    handle_prefix=None,
+                    dynamic=dynamic,
+                )
+                self.assertEqual(extra["arch_str"], "ideogram46")
+                weight = loaded["layers.0.feed_forward.w2.weight"]
+                if dynamic:
+                    loaded_shape = tuple(weight._params.orig_shape)
+                else:
+                    loaded_shape = tuple(weight.tensor_shape)
+                self.assertEqual(loaded_shape, (512, 1024))
+                del loaded, weight
+                gc.collect()
+
+        self.assertIsInstance(model_arch, ModelIdeogram46)
+        self.assertEqual(architecture, "ideogram46")
+        # Mixed Q4_K_M promotions for the recognizable roles.
+        self.assertEqual(
+            tensor_types["layers.0.attention.qkv.weight"],
+            gguf.GGMLQuantizationType.Q5_K,
+        )
+        self.assertEqual(
+            tensor_types["layers.0.feed_forward.w2.weight"],
+            gguf.GGMLQuantizationType.Q6_K,
+        )
+        # Remaining block linears use the Q4_K base type.
+        self.assertEqual(
+            tensor_types["layers.0.feed_forward.w1.weight"],
+            gguf.GGMLQuantizationType.Q4_K,
+        )
+        self.assertEqual(
+            tensor_types["layers.0.attention.o.weight"],
+            gguf.GGMLQuantizationType.Q4_K,
+        )
+        # Conditioning, modulation, and input/output projections keep source precision.
+        for key in (
+            "t_embedding.mlp_in.weight",
+            "adaln_proj.weight",
+            "llm_cond_proj.weight",
+            "input_proj.weight",
+            "ref_latent_proj.weight",
+            "layers.0.adaln_modulation.weight",
+            "final_layer.adaln_modulation.weight",
+            "final_layer.linear.weight",
+        ):
+            self.assertEqual(
+                tensor_types[key],
+                gguf.GGMLQuantizationType.BF16,
+                key,
+            )
+        # The indicator embeddings are protected by keys_noquant at full size
+        # (2 x 4608), but at this scaled-down size (2 x 512 = 1024 params) the
+        # small-tensor rule already keeps them in F32.
+        for key in ("embed_image_indicator.weight", "reference_latent_indicator.weight"):
+            self.assertIn(
+                tensor_types[key],
+                {gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.BF16},
+                key,
+            )
+        # One-dimensional norms and biases stay F32.
+        self.assertEqual(
+            tensor_types["layers.0.attention_norm1.weight"],
+            gguf.GGMLQuantizationType.F32,
+        )
+        self.assertEqual(
+            tensor_types["final_layer.linear.bias"],
+            gguf.GGMLQuantizationType.F32,
+        )
 
 
 if __name__ == "__main__":

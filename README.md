@@ -36,6 +36,7 @@ Pre-quantized models (🍴 icon on ones added by this fork):
 - [stable-diffusion-3.5-large-turbo GGUF](https://huggingface.co/city96/stable-diffusion-3.5-large-turbo-gguf)  
 - [Krea 2 (Both Turbo and Raw)](https://huggingface.co/molbal/krea2-gguf) 🍴  
 - [Ideogram 4](https://huggingface.co/molbal/ideogram-4-gguf) 🍴  
+- [Ideogram 4.6](https://huggingface.co/molbal/ideogram-4.6-gguf) 🍴  
 - [MiniMax H3](https://huggingface.co/molbal/MiniMax-H3-GGUF) 🍴  
 - [MiniMax H3 Image](https://huggingface.co/molbal/MiniMax-H3-Image-GGUF) 🍴  
 - [MiniMax Music3](https://huggingface.co/molbal/Minimax-Music3-GGUF) 🍴  
@@ -58,9 +59,16 @@ Support for quantizing T5 has also been added, these can be used using the vario
 
 ## Converting Models
 
+
+This node pack includes a GGUF converter. It has 3 possible interfaces that you can use: 
+- a python file you can call directly
+- a web interface
+- a custom node
+
 Each option is documented here: [Quantizing models](https://molbal.github.io/gguf/ecosystem/quantizing-models.html)
 
-### Supported Conversion Formats
+
+## Supported Conversion Formats
 
 | Format | Storage / execution       | Recommended use                                             |
 |--------|---------------------------|-------------------------------------------------------------|
