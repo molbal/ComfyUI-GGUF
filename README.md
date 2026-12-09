@@ -38,7 +38,7 @@ Pre-quantized models (🍴 icon on ones added by this fork):
 - [Ideogram 4](https://huggingface.co/molbal/ideogram-4-gguf) 🍴  
 - [Ideogram 4.6](https://huggingface.co/molbal/ideogram-4.6-gguf) 🍴  
 - [MiniMax H3](https://huggingface.co/molbal/MiniMax-H3-GGUF) 🍴  
-- [MiniMax H3 Image](https://huggingface.co/molbal/MiniMax-H3-GGUF) 🍴  
+- [MiniMax H3 Image](https://huggingface.co/molbal/MiniMax-H3-Image-GGUF) 🍴  
 - [MiniMax Music3](https://huggingface.co/molbal/Minimax-Music3-GGUF) 🍴  
 - [LTX 2.5](https://huggingface.co/molbal/LTX-2.5-GGUF) 🍴  
 - [Qwen Image 2.1](https://huggingface.co/molbal/Qwen-Image-2.1-GGUF) 🍴  

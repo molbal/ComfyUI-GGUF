@@ -36,6 +36,7 @@ from tools.convert import (
     ModelFibo2,
     ModelIdeogram,
     ModelIdeogram46,
+    ModelLumina2,
     ModelMOSSImage,
     ModelQwen3,
     ModelQwen3VL,
@@ -795,6 +796,196 @@ class Flux3ConversionTests(unittest.TestCase):
             gc.collect()
 
 
+class Lumina2ConversionTests(unittest.TestCase):
+    """Z-Image / Z-Image Turbo NextDiT (ModelLumina2) quantization rules."""
+
+    @staticmethod
+    def _source_state_dict():
+        torch.manual_seed(43)
+        dim = 3840
+        return {
+            "cap_embedder.0.weight": torch.randn((256,), dtype=torch.bfloat16),
+            "cap_embedder.1.weight": torch.randn((dim, 256), dtype=torch.bfloat16),
+            "cap_embedder.1.bias": torch.randn((dim,), dtype=torch.bfloat16),
+            "context_refiner.0.attention.qkv.weight": torch.randn((3 * 256, 256), dtype=torch.bfloat16),
+            "x_pad_token": torch.randn((1, dim), dtype=torch.bfloat16),
+            "cap_pad_token": torch.randn((1, dim), dtype=torch.bfloat16),
+            "layers.0.adaLN_modulation.1.weight": torch.randn((dim, 256), dtype=torch.bfloat16),
+            "layers.0.attention.qkv.weight": torch.randn((3 * 256, 256), dtype=torch.bfloat16),
+            "layers.0.feed_forward.w13.weight": torch.randn((2 * 256, 256), dtype=torch.bfloat16),
+            "final_layer.linear.weight": torch.randn((64, dim), dtype=torch.bfloat16),
+            "final_layer.adaLN_modulation.1.weight": torch.randn((dim, 256), dtype=torch.bfloat16),
+        }
+
+    @staticmethod
+    def _read_tensor_types(path):
+        reader = gguf.GGUFReader(str(path))
+        tensor_types = {tensor.name: tensor.tensor_type for tensor in reader.tensors}
+        tensor_shapes = {
+            tensor.name: tuple(int(v) for v in reversed(tensor.shape))
+            for tensor in reader.tensors
+        }
+        architecture = reader.get_field("general.architecture").contents()
+        reader.tensors.clear()
+        reader.fields.clear()
+        reader.data._mmap.close()
+        del reader
+        return tensor_types, tensor_shapes, architecture
+
+    def test_detects_lumina2_arch(self):
+        model_arch = detect_arch(self._source_state_dict())
+
+        self.assertIsInstance(model_arch, ModelLumina2)
+        self.assertEqual(model_arch.arch, "lumina2")
+        self.assertIn("pad_token", model_arch.keys_hiprec)
+        self.assertIn("^cap_embedder.", model_arch.keys_q8_cr)
+
+    def test_q8_cr_keeps_pad_tokens_f32_without_scale_tensors(self):
+        with TemporaryDirectory() as temp_dir:
+            output_path = Path(temp_dir) / "z-image-Q8_CR.gguf"
+            converted_path, model_arch = convert_state_dict(
+                self._source_state_dict(),
+                str(output_path),
+                quant_type_name="Q8_CR",
+                quantization_device="cpu",
+            )
+
+            tensor_types, tensor_shapes, architecture = self._read_tensor_types(converted_path)
+
+            loader = load_gguf_loader()
+            for dynamic in (False, True):
+                loaded, extra = loader.gguf_sd_loader(
+                    converted_path,
+                    handle_prefix=None,
+                    dynamic=dynamic,
+                )
+                self.assertEqual(extra["arch_str"], "lumina2")
+                for pad_key in ("x_pad_token", "cap_pad_token"):
+                    self.assertIn(pad_key, loaded)
+                    self.assertEqual(tuple(loaded[pad_key].shape), (1, 3840))
+                del loaded
+                gc.collect()
+
+        self.assertIsInstance(model_arch, ModelLumina2)
+        self.assertEqual(architecture, "lumina2")
+        for pad_key in ("x_pad_token", "cap_pad_token"):
+            self.assertEqual(tensor_types[pad_key], gguf.GGMLQuantizationType.F32)
+            self.assertEqual(tensor_shapes[pad_key], (1, 3840))
+            self.assertNotIn(f"{pad_key}_scale", tensor_types)
+            self.assertNotIn(f"comfy.gguf.quant.{pad_key}", tensor_shapes)
+        # Final patch linear stays F32; caption embedder and AdaLN become INT8.
+        self.assertEqual(
+            tensor_types["final_layer.linear.weight"],
+            gguf.GGMLQuantizationType.F32,
+        )
+        for key in (
+            "cap_embedder.1.weight",
+            "layers.0.adaLN_modulation.1.weight",
+            "final_layer.adaLN_modulation.1.weight",
+        ):
+            self.assertEqual(tensor_types[key], gguf.GGMLQuantizationType.I8)
+            self.assertEqual(tensor_types[f"{key}_scale"], gguf.GGMLQuantizationType.F32)
+        self.assertEqual(
+            tensor_types["layers.0.attention.qkv.weight"],
+            gguf.GGMLQuantizationType.I8,
+        )
+
+    def test_q4_cr_and_q4_cr_l_keep_pad_tokens_unpacked(self):
+        with TemporaryDirectory() as temp_dir:
+            for quant_type, expected_backing in (("Q4_CR", "w4a4"), ("Q4_CR_L", "w4a8")):
+                with self.subTest(quant_type=quant_type):
+                    output_path = Path(temp_dir) / f"z-image-{quant_type}.gguf"
+                    converted_path, _ = convert_state_dict(
+                        self._source_state_dict(),
+                        str(output_path),
+                        quant_type_name=quant_type,
+                        quantization_device="cpu",
+                    )
+
+                    tensor_types, tensor_shapes, _ = self._read_tensor_types(converted_path)
+
+                    self.assertEqual(tensor_types["x_pad_token"], gguf.GGMLQuantizationType.F32)
+                    self.assertEqual(tensor_types["cap_pad_token"], gguf.GGMLQuantizationType.F32)
+                    self.assertEqual(tensor_shapes["x_pad_token"], (1, 3840))
+                    self.assertEqual(tensor_shapes["cap_pad_token"], (1, 3840))
+                    self.assertNotIn("x_pad_token_scale", tensor_types)
+                    self.assertNotIn("cap_pad_token_scale", tensor_types)
+                    self.assertEqual(
+                        tensor_types["final_layer.linear.weight"],
+                        gguf.GGMLQuantizationType.F32,
+                    )
+
+                    reader = gguf.GGUFReader(str(converted_path))
+                    caption_field = reader.get_field("comfy.gguf.quant.cap_embedder.1.weight")
+                    caption_conf = json.loads(
+                        str(caption_field.parts[caption_field.data[-1]], "utf-8")
+                    )
+                    adaln_field = reader.get_field(
+                        "comfy.gguf.quant.layers.0.adaLN_modulation.1.weight"
+                    )
+                    adaln_conf = json.loads(
+                        str(adaln_field.parts[adaln_field.data[-1]], "utf-8")
+                    )
+                    mlp_field = reader.get_field(
+                        "comfy.gguf.quant.layers.0.feed_forward.w13.weight"
+                    )
+                    mlp_conf = json.loads(str(mlp_field.parts[mlp_field.data[-1]], "utf-8"))
+                    del caption_field, adaln_field, mlp_field
+                    reader.tensors.clear()
+                    reader.fields.clear()
+                    reader.data._mmap.close()
+                    del reader
+
+                    self.assertEqual(caption_conf["format"], "int8_tensorwise")
+                    self.assertEqual(adaln_conf["format"], "int8_tensorwise")
+                    self.assertEqual(mlp_conf["format"], "int4_cr")
+                    self.assertEqual(mlp_conf["backing"], expected_backing)
+
+                    loader = load_gguf_loader()
+                    for dynamic in (False, True):
+                        loaded, extra = loader.gguf_sd_loader(
+                            converted_path,
+                            handle_prefix=None,
+                            dynamic=dynamic,
+                        )
+                        self.assertEqual(
+                            extra["gguf_quant_mode"],
+                            "int4_cr_w4a8" if quant_type == "Q4_CR_L" else "int4_cr_w4a4",
+                        )
+                        self.assertEqual(
+                            tuple(loaded["x_pad_token"].shape),
+                            (1, 3840),
+                        )
+                        self.assertEqual(
+                            tuple(loaded["cap_pad_token"].shape),
+                            (1, 3840),
+                        )
+                        del loaded
+                        gc.collect()
+
+    def test_k_quant_selection_preserves_pad_tokens(self):
+        state_dict = self._source_state_dict()
+        model_arch = detect_arch(state_dict)
+
+        for quant_type in ("Q4_K_M", "Q6_K"):
+            plan = plan_k_quantization(state_dict, model_arch, quant_type)
+            with self.subTest(quant_type=quant_type):
+                self.assertEqual(plan["x_pad_token"], gguf.GGMLQuantizationType.F32)
+                self.assertEqual(plan["cap_pad_token"], gguf.GGMLQuantizationType.F32)
+                self.assertEqual(
+                    plan["final_layer.linear.weight"],
+                    gguf.GGMLQuantizationType.F32,
+                )
+                self.assertIn(
+                    plan["layers.0.attention.qkv.weight"],
+                    {
+                        gguf.GGMLQuantizationType.Q4_K,
+                        gguf.GGMLQuantizationType.Q5_K,
+                        gguf.GGMLQuantizationType.Q6_K,
+                    },
+                )
+
+
 class QwenImage21ConversionTests(unittest.TestCase):
     def test_detects_qwen_image_21_from_distinctive_dit_keys(self):
         state_dict = {
@@ -916,6 +1107,16 @@ class QwenImage21ConversionTests(unittest.TestCase):
                 error_msgs=[],
             )
             x = torch.randn((3, 512), dtype=torch.float32)
+            # The mixed Q8_CR layer stays INT8 (TensorWiseINT8Layout) instead of being
+            # materialized to the compute dtype, and runs through the native INT8 Linear.
+            self.assertEqual(getattr(q8_layer.weight, "_layout_cls", None), "TensorWiseINT8Layout")
+            self.assertEqual(q8_layer.weight.nbytes, 64 * 512)
+            # INT8 activations add about 1% error on top of the weight quantization.
+            q8_reference = torch.nn.functional.linear(
+                x, state_dict["transformer_blocks.0.attn.to_q.weight"].float()
+            )
+            q8_out = q8_layer(x).float()
+            self.assertLess(((q8_out - q8_reference).norm() / q8_reference.norm()).item(), 0.03)
             self.assertEqual(q4_layer._linear_dtype_for_input(x), "int8")
             qt = q4_layer._get_cached_quantized_weight(torch.device("cpu"))
             self.assertEqual(qt._params.linear_dtype, "int8")
@@ -1640,8 +1841,9 @@ class QwenImage21InferenceFallbackTests(unittest.TestCase):
                 )
             )
 
-            loaded, = self.nodes.UnetLoaderGGUF().load_unet("qwen-image-2.1-Q4_0.gguf")
+            loaded, model_name = self.nodes.UnetLoaderGGUF().load_unet("qwen-image-2.1-Q4_0.gguf")
 
+        self.assertEqual(model_name, "qwen-image-2.1-Q4_0.gguf")
         model_options = load_model.call_args.kwargs["model_options"]
         self.assertIs(loaded, patcher)
         self.assertEqual(model_options["dtype"], torch.float16)
@@ -5829,3 +6031,352 @@ class Ideogram46ConversionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Q4CRLBackendSelectionTests(unittest.TestCase):
+    """Q4_CR_L uses comfy_kitchen's native W4A8 path on CUDA and, when its kernel supports the
+    row, on HIP; anything else must take the dense fallback (never INT4 activations)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ops_module = ops_module_factory()
+        cls.layer = ops_factory(default_linear_dtype="int8").Linear(3072, 64, bias=False)
+
+    def _check(self, backend, hip_supported=True):
+        from types import SimpleNamespace
+        from comfy_kitchen.registry import registry
+
+        x = SimpleNamespace(device=SimpleNamespace(type="cuda"), shape=(2, 3072), dtype=torch.bfloat16)
+        qweight = SimpleNamespace(
+            _qdata=None,
+            _params=SimpleNamespace(scale=None, convrot_groupsize=256, quant_group_size=64),
+        )
+        with mock.patch.object(registry, "get_capable_backend", return_value=backend), \
+                mock.patch.object(self.ops_module, "_hip_convrot_supported", return_value=hip_supported) as support:
+            return self.layer._has_native_w4a8_cuda_backend(x, qweight), support
+
+    def test_cuda_backend_is_native(self):
+        result, support = self._check("cuda")
+        self.assertTrue(result)
+        support.assert_not_called()
+
+    def test_hip_backend_requires_kernel_support(self):
+        self.assertTrue(self._check("hip", hip_supported=True)[0])
+        self.assertFalse(self._check("hip", hip_supported=False)[0])
+
+    def test_other_backends_use_the_dense_fallback(self):
+        self.assertFalse(self._check("eager")[0])
+
+    def test_hip_support_check_passes_row_width_and_group_size(self):
+        from types import SimpleNamespace
+        from comfy_kitchen.backends import hip as kitchen_hip
+
+        x = SimpleNamespace(device="dev", shape=(5, 8192), dtype=torch.bfloat16)
+        with mock.patch.object(kitchen_hip, "_convrot_supported", return_value=False, create=True) as check:
+            self.assertFalse(self.ops_module._hip_convrot_supported(x, 256))
+        check.assert_called_once_with(8192, 256, "dev", torch.bfloat16)
+
+
+class Qwen35PreconvertedTextEncoderTests(unittest.TestCase):
+    """qwen35 GGUFs that already use ComfyUI key names must not get the llama.cpp reversal."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.loader = load_gguf_loader()
+
+    def _q8_0(self, rows, cols):
+        # Q8_0: 32 values per block stored as 34 bytes (fp16 scale + 32 int8)
+        return self.loader.GGMLTensor(
+            torch.zeros((rows, cols // 32 * 34), dtype=torch.uint8),
+            tensor_type=gguf.GGMLQuantizationType.Q8_0,
+            tensor_shape=(rows, cols),
+        )
+
+    def _load(self, state_dict):
+        with mock.patch.object(
+            self.loader,
+            "gguf_sd_loader",
+            return_value=(state_dict, {"arch_str": "qwen35", "metadata": {}}),
+        ), mock.patch.object(
+            self.loader,
+            "gguf_mmproj_loader",
+            return_value={},
+        ) as mmproj_loader:
+            loaded = self.loader.gguf_clip_loader("qwen35-te-comfy-keys.gguf")
+        return loaded, mmproj_loader
+
+    def test_comfy_key_names_are_loaded_without_llamacpp_reversal(self):
+        prefix = "model.language_model.layers.0."
+        norm = torch.full((4,), 0.25)
+        a_log = torch.tensor([-1.5, -2.0])
+        lm_head = torch.randn(8, 4)
+        loaded, mmproj_loader = self._load({
+            "model.language_model.embed_tokens.weight": torch.randn(8, 4),
+            prefix + "input_layernorm.weight": norm.clone(),
+            prefix + "linear_attn.A_log": a_log.clone(),
+            "lm_head.weight": lm_head.clone(),
+        })
+
+        # norms stay raw (no -1) and A_log is not passed through log(-x)
+        torch.testing.assert_close(loaded[prefix + "input_layernorm.weight"], norm)
+        torch.testing.assert_close(loaded[prefix + "linear_attn.A_log"], a_log)
+        torch.testing.assert_close(loaded["lm_head.weight"], lm_head)
+        # no embedded vision tower, so the mmproj sidecar is consulted like on the llama.cpp path
+        mmproj_loader.assert_called_once_with("qwen35-te-comfy-keys.gguf")
+
+    def test_embedded_vision_tower_skips_the_mmproj_sidecar(self):
+        visual = torch.randn(4, 4)
+        loaded, mmproj_loader = self._load({
+            "model.language_model.embed_tokens.weight": torch.randn(8, 4),
+            "model.visual.blocks.0.attn.proj.weight": visual.clone(),
+        })
+
+        torch.testing.assert_close(loaded["model.visual.blocks.0.attn.proj.weight"], visual)
+        mmproj_loader.assert_not_called()
+
+    def test_quantized_embedding_and_lm_head_are_dequantized(self):
+        loaded, _ = self._load({
+            "model.language_model.embed_tokens.weight": self._q8_0(8, 64),
+            "lm_head.weight": self._q8_0(8, 64),
+        })
+
+        embed = loaded["model.language_model.embed_tokens.weight"]
+        self.assertFalse(self.loader.is_quantized(embed))
+        self.assertEqual(embed.dtype, torch.float16)
+        self.assertEqual(tuple(embed.shape), (8, 64))
+        head = loaded["lm_head.weight"]
+        self.assertFalse(self.loader.is_quantized(head))
+        self.assertEqual(tuple(head.shape), (8, 64))
+
+    def test_llamacpp_layout_is_still_corrected(self):
+        loaded, _ = self._load({
+            "token_embd.weight": torch.randn(8, 4),
+            "blk.0.attn_norm.weight": torch.full((4,), 1.25),
+            "output_norm.weight": torch.ones(4),
+        })
+
+        # llama.cpp stores RMS norm weights as (w + 1)
+        torch.testing.assert_close(
+            loaded["model.language_model.layers.0.input_layernorm.weight"], torch.full((4,), 0.25)
+        )
+        torch.testing.assert_close(loaded["model.language_model.norm.weight"], torch.zeros(4))
+
+
+class LoaderModelNameOutputTests(unittest.TestCase):
+    """Every loader returns the selected filename as a trailing STRING output."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.nodes = nodes_factory()
+
+    LOADER_NODE_IDS = (
+        "UnetLoaderGGUF",
+        "UnetLoaderGGUFAdvanced",
+        "UnetLoaderGGUFDynamicVRAM",
+        "VAELoaderGGUF",
+        "LTXVLatentUpscaleModelLoaderGGUF",
+        "GGUFLoraImport",
+        "CLIPLoaderGGUF",
+        "CLIPLoaderGGUFDynamicVRAM",
+        "DualCLIPLoaderGGUF",
+        "DualCLIPLoaderGGUFDynamicVRAM",
+        "TripleCLIPLoaderGGUF",
+        "TripleCLIPLoaderGGUFDynamicVRAM",
+        "QuadrupleCLIPLoaderGGUF",
+        "QuadrupleCLIPLoaderGGUFDynamicVRAM",
+    )
+
+    def test_every_loader_declares_model_name_after_its_payloads(self):
+        self.assertEqual(set(self.LOADER_NODE_IDS), set(self.nodes.NODE_CLASS_MAPPINGS) - {"TargetedQuantizationGGUF"})
+        for node_id in self.LOADER_NODE_IDS:
+            with self.subTest(node=node_id):
+                node_class = self.nodes.NODE_CLASS_MAPPINGS[node_id]
+                return_types = node_class.RETURN_TYPES
+                return_names = getattr(node_class, "RETURN_NAMES", return_types)
+                self.assertEqual(len(return_names), len(return_types))
+                self.assertEqual(return_types[-1], "STRING")
+                self.assertEqual(return_names[-1], "model_name")
+
+    def _loader_name(self, *names):
+        return ", ".join(names)
+
+    def test_unet_loader_returns_selected_filename(self):
+        patcher = SimpleNamespace(model=SimpleNamespace())
+        with ExitStack() as stack:
+            self._patch_unet_loader(stack, patcher)
+            loaded, model_name = self.nodes.UnetLoaderGGUF().load_unet("flux1-dev-Q4_K_M.gguf")
+        self.assertIs(loaded, patcher)
+        self.assertEqual(model_name, "flux1-dev-Q4_K_M.gguf")
+
+    def test_dynamic_unet_loader_returns_selected_filename(self):
+        patcher = SimpleNamespace(model=SimpleNamespace())
+        with ExitStack() as stack:
+            self._patch_unet_loader(stack, patcher)
+            stack.enter_context(
+                mock.patch.object(self.nodes, "_require_dynamic_vram")
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    self.nodes, "_clone_as_dynamic_gguf_patcher", return_value=patcher
+                )
+            )
+            loaded, model_name = self.nodes.UnetLoaderGGUFDynamicVRAM().load_unet(
+                "krea2-turbo-Q8_CR.gguf"
+            )
+        self.assertIs(loaded, patcher)
+        self.assertEqual(model_name, "krea2-turbo-Q8_CR.gguf")
+
+    def test_vae_loader_returns_selected_filename(self):
+        vae = SimpleNamespace(throw_exception_if_invalid=mock.Mock())
+        with ExitStack() as stack:
+            self._patch_unet_loader(stack, SimpleNamespace())
+            stack.enter_context(
+                mock.patch.object(
+                    self.nodes,
+                    "gguf_sd_loader",
+                    return_value=({}, {"arch_str": "minimax_h3_vae", "gguf_quant_mode": "int8_convrot"}),
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    self.nodes, "get_gguf_q8_ops", return_value=lambda: SimpleNamespace()
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(self.nodes.comfy.sd, "VAE", return_value=vae)
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    self.nodes.inspect,
+                    "signature",
+                    return_value=SimpleNamespace(
+                        parameters={"sd": None, "metadata": None, "operations": None}
+                    ),
+                )
+            )
+            loaded, model_name = self.nodes.VAELoaderGGUF().load_vae("minimax-h3-vae-Q8_CR.gguf")
+        self.assertIs(loaded, vae)
+        self.assertEqual(model_name, "minimax-h3-vae-Q8_CR.gguf")
+
+    def test_clip_loader_returns_selected_filename(self):
+        clip = SimpleNamespace(patcher=SimpleNamespace())
+        with ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(
+                    self.nodes, "_resolve_clip_path", return_value="t5-v1_1-xxl-Q8_0.gguf"
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(self.nodes.CLIPLoaderGGUF, "load_data", return_value=[{}])
+            )
+            stack.enter_context(
+                mock.patch.object(self.nodes.CLIPLoaderGGUF, "load_patcher", return_value=clip)
+            )
+            loaded, model_name = self.nodes.CLIPLoaderGGUF().load_clip("t5-v1_1-xxl-Q8_0.gguf")
+        self.assertIs(loaded, clip)
+        self.assertEqual(model_name, "t5-v1_1-xxl-Q8_0.gguf")
+
+    def test_multi_clip_loader_joins_selected_filenames(self):
+        clip = SimpleNamespace(patcher=SimpleNamespace())
+        names = ("clip-a.gguf", "clip-b.safetensors", "clip-c.gguf", "clip-d.gguf")
+        with ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(self.nodes, "_resolve_clip_path", side_effect=lambda name: name)
+            )
+            stack.enter_context(
+                mock.patch.object(self.nodes.CLIPLoaderGGUF, "load_data", return_value=[{}] * 4)
+            )
+            stack.enter_context(
+                mock.patch.object(self.nodes.CLIPLoaderGGUF, "load_patcher", return_value=clip)
+            )
+            loaded, model_name = self.nodes.QuadrupleCLIPLoaderGGUF().load_clip(*names)
+        self.assertIs(loaded, clip)
+        self.assertEqual(model_name, self._loader_name(*names))
+
+    def test_dynamic_multi_clip_loader_joins_selected_filenames(self):
+        clip = SimpleNamespace(patcher=SimpleNamespace())
+        names = ("clip-a.gguf", "clip-b.gguf")
+        with ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(self.nodes, "_resolve_clip_path", side_effect=lambda name: name)
+            )
+            stack.enter_context(
+                mock.patch.object(self.nodes, "_load_dynamic_gguf_clip", return_value=clip)
+            )
+            loaded, model_name = self.nodes.DualCLIPLoaderGGUFDynamicVRAM().load_clip(
+                *names, type="sd3"
+            )
+        self.assertIs(loaded, clip)
+        self.assertEqual(model_name, self._loader_name(*names))
+
+    def test_lora_import_returns_selected_filename(self):
+        model, clip, patched_model, patched_clip = (SimpleNamespace() for _ in range(4))
+        with ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(self.nodes, "_gguf_lora_path", return_value="style.gguf")
+            )
+            stack.enter_context(
+                mock.patch.object(self.nodes, "load_gguf_lora", return_value=(None, [], {}))
+            )
+            stack.enter_context(
+                mock.patch.object(self.nodes, "_gguf_lora_key_map", return_value={})
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    self.nodes, "_remap_gguf_lora_for_comfy", return_value={}
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    self.nodes.comfy.sd,
+                    "load_lora_for_models",
+                    return_value=(patched_model, patched_clip),
+                )
+            )
+            loaded_model, loaded_clip, model_name = self.nodes.GGUFLoraImport().load_lora(
+                model, "style.gguf", 1.0, clip=clip
+            )
+        self.assertIs(loaded_model, patched_model)
+        self.assertIs(loaded_clip, patched_clip)
+        self.assertEqual(model_name, "style.gguf")
+
+    def _patch_unet_loader(self, stack, patcher):
+        progress = mock.Mock()
+        progress.callback_for.return_value = None
+        stack.enter_context(
+            mock.patch.object(self.nodes, "GGUFLoadProgress", return_value=progress)
+        )
+        stack.enter_context(
+            mock.patch.object(
+                self.nodes,
+                "gguf_sd_loader",
+                return_value=({}, {"arch_str": "flux", "metadata": {}}),
+            )
+        )
+        stack.enter_context(
+            mock.patch.object(
+                self.nodes.folder_paths, "get_full_path", side_effect=lambda _, name: name
+            )
+        )
+        stack.enter_context(
+            mock.patch.object(
+                self.nodes,
+                "_legacy_gguf_ops",
+                return_value=SimpleNamespace(
+                    Linear=SimpleNamespace(dequant_dtype=None, patch_dtype=None)
+                ),
+            )
+        )
+        stack.enter_context(
+            mock.patch.object(self.nodes, "_qwen_image21_fp16_fallback_dtype", return_value=None)
+        )
+        stack.enter_context(
+            mock.patch.object(
+                self.nodes.comfy.sd,
+                "load_diffusion_model_state_dict",
+                return_value=patcher,
+            )
+        )
+        stack.enter_context(
+            mock.patch.object(self.nodes.GGUFModelPatcher, "clone", return_value=patcher)
+        )
