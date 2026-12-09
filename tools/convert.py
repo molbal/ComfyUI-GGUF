@@ -364,6 +364,45 @@ class ModelLumina2(ModelTemplate):
         ("cap_embedder.1.weight", "context_refiner.0.attention.qkv.weight")
     ]
 
+class ModelIdeogram46(ModelTemplate):
+    """
+    Ideogram 4.6 dev — same single-stream backbone family as Ideogram 4, with
+    VAE-latent reference image tokens inserted between the text and the image
+    (``[text, references, image]``). The 4.6-only ``ref_latent_proj`` and
+    ``reference_latent_indicator`` tensors distinguish it from Ideogram 4.
+
+    ComfyUI detects both generations as image_model "ideogram4" and selects the
+    Ideogram46 model (ref_in_channels=512, Ideogram46 latent format) when
+    ``ref_latent_proj`` is present. Requires a ComfyUI build with Ideogram 4.6
+    support (post-v0.47.0; commit 7f20a415 "feat: Support Ideogram 4.6").
+    Key layout verified from ideogram_4.6_bf16.safetensors (461 tensors, BF16).
+    """
+    arch = "ideogram46"
+    keys_detect = [
+        (
+            "ref_latent_proj.weight",
+            "reference_latent_indicator.weight",
+            "t_embedding.mlp_in.weight",
+            "layers.0.attention.qkv.weight",
+        )
+    ]
+    # Conditioning, time embedding, modulation, and input/output projections are
+    # numerically sensitive and stay at source precision, matching the upstream
+    # reference quantized export. input_proj also has a 128-wide input that
+    # cannot be represented by 256-value K-quant rows.
+    keys_noquant = [
+        "^t_embedding.",
+        "^adaln_proj.",
+        "^llm_cond_proj.",
+        "^input_proj.",
+        "^ref_latent_proj.",
+        "adaln_modulation",
+        "^embed_image_indicator.",
+        "^reference_latent_indicator.",
+        "^final_layer.",
+    ]
+
+
 class ModelIdeogram(ModelTemplate):
     arch = "ideogram"
     keys_detect = [
@@ -665,7 +704,7 @@ class ModelFibo2(ModelTemplate):
 
 arch_list = [ModelFlux, ModelFlux3, ModelSD3, ModelAura, ModelHiDream, CosmosPredict2,
              ModelLTXV, ModelLTXVUpsampler, ModelHyVid, ModelWan, ModelSDXL, ModelSD1, ModelLumina2,
-             ModelKrea2, ModelIdeogram, ModelMinimaxH3, ModelMinimaxH3Image, ModelMinimaxH3VAE,
+             ModelKrea2, ModelIdeogram46, ModelIdeogram, ModelMinimaxH3, ModelMinimaxH3Image, ModelMinimaxH3VAE,
              ModelMiniMaxMusic3DiT, ModelMiniMaxMusic3TextEncoder, ModelQwen3, ModelQwen3VL,
              ModelQwenImage21, ModelMOSSImage, ModelFibo2]
 

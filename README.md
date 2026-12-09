@@ -36,6 +36,7 @@ Pre-quantized models (🍴 icon on ones added by this fork):
 - [stable-diffusion-3.5-large-turbo GGUF](https://huggingface.co/city96/stable-diffusion-3.5-large-turbo-gguf)  
 - [Krea 2 (Both Turbo and Raw)](https://huggingface.co/molbal/krea2-gguf) 🍴  
 - [Ideogram 4](https://huggingface.co/molbal/ideogram-4-gguf) 🍴  
+- [Ideogram 4.6](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) 🍴  
 - [MiniMax H3](https://huggingface.co/molbal/MiniMax-H3-GGUF) 🍴  
 - [MiniMax H3 Image](https://huggingface.co/molbal/MiniMax-H3-GGUF) 🍴  
 - [MiniMax Music3](https://huggingface.co/molbal/Minimax-Music3-GGUF) 🍴  
@@ -98,6 +99,30 @@ introduced in upstream commit
 [`e087d8f6`](https://github.com/Comfy-Org/ComfyUI/commit/e087d8f6cb7c6cdb11b59dc7c9bf17c79f8d877d).
 Standard GGML quants are dequantized for PyTorch compute; only the repository's
 supported `Q8_CR` route uses native INT8 Linear execution.
+
+Ideogram 4.6 dev (the `[text, references, image]` successor of Ideogram 4 with
+VAE-latent reference tokens) is detected as the `ideogram46` architecture from
+its `ref_latent_proj` / `reference_latent_indicator` tensors. Convert the BF16
+checkpoint with:
+
+```powershell
+python tools\convert.py --src "$env:USERPROFILE\Models\ideogram_4.6_bf16.safetensors" --streamed --quant-type Q4_K_M
+```
+
+Loading requires ComfyUI with Ideogram 4.6 support (upstream commit
+[`7f20a415`](https://github.com/Comfy-Org/ComfyUI/commit/7f20a415bf002e077efb04698fe8e49bf610a01c),
+after v0.47.0): ComfyUI detects the GGUF as its `Ideogram46` model and applies
+the Ideogram 4.6 latent format. Use the **Unet Loader (GGUF, Dynamic VRAM)**
+node, the stock Qwen3-VL-8B text encoder loaded with type `ideogram4`, and the
+FLUX.2 VAE; the model runs 12 guidance-free steps with the **Ideogram 4
+Scheduler** (`mu=1.25`, `std=2.25`, `alpha=0.25`). The optional
+`qwen3vl_8b_ideogram_4.6_magic_prompt_lora` LoRA goes on the text encoder with
+the **Ideogram 4.6 Magic Prompt** node. Conditioning (`t_embedding`,
+`llm_cond_proj`, `input_proj`, `ref_latent_proj`), the per-block AdaLN
+modulations, the indicator embeddings, and the `final_layer` stay at source
+BF16 precision; the remaining block linears follow the selected mixed K-quant
+plan. Standard GGML quants are dequantized before PyTorch compute; only
+`Q8_CR` uses native INT8 Linear execution.
 
 This node pack includes a GGUF converter. It has 3 possible interfaces that you can use: 
 - a python file you can call directly
