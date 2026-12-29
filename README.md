@@ -63,6 +63,12 @@ a sidecar by file name and logs which one it used, a listed file loads that
 exact projector, and **Off** skips the vision projector. The loaders also return
 the projector they loaded as a `mmproj_name` string output.
 
+Each GGUF CLIP loader (including the Legacy and Dynamic VRAM variants) also
+accepts the same optional **device** setting as ComfyUI's built-in `CLIPLoader`
+nodes: **default** uses ComfyUI's normal text-encoder device, while **cpu** sets
+the load and offload devices to CPU. Workflows that do not set **device** keep
+the previous behavior.
+
 
 ## Converting Models
 

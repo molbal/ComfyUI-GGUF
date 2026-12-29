@@ -6993,6 +6993,259 @@ class LoaderModelNameOutputTests(unittest.TestCase):
         )
 
 
+class ClipLoaderDeviceTests(unittest.TestCase):
+    """Every GGUF CLIP loader exposes the core optional device setting."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.nodes = nodes_factory()
+
+    LEGACY_LOADERS = (
+        ("CLIPLoaderGGUF", 1, {"type": "stable_diffusion"}),
+        ("DualCLIPLoaderGGUF", 2, {"type": "sd3"}),
+        ("TripleCLIPLoaderGGUF", 3, {"type": "sd3"}),
+        ("QuadrupleCLIPLoaderGGUF", 4, {"type": "stable_diffusion"}),
+    )
+    DYNAMIC_LOADERS = (
+        ("CLIPLoaderGGUFDynamicVRAM", 1, {"type": "stable_diffusion"}),
+        ("DualCLIPLoaderGGUFDynamicVRAM", 2, {"type": "sd3"}),
+        ("TripleCLIPLoaderGGUFDynamicVRAM", 3, {"type": "sd3"}),
+        ("QuadrupleCLIPLoaderGGUFDynamicVRAM", 4, {"type": "stable_diffusion"}),
+    )
+
+    @staticmethod
+    def _clip_names(count):
+        return tuple(f"clip-{index}.gguf" for index in range(1, count + 1))
+
+    def test_all_clip_loaders_expose_core_device_option(self):
+        expected = self.nodes.nodes.CLIPLoader.INPUT_TYPES()["optional"]["device"]
+        for node_id, _, _ in self.LEGACY_LOADERS + self.DYNAMIC_LOADERS:
+            with self.subTest(node=node_id):
+                node_class = self.nodes.NODE_CLASS_MAPPINGS[node_id]
+                self.assertEqual(node_class.INPUT_TYPES()["optional"]["device"], expected)
+
+    def test_apply_clip_device_only_sets_cpu_devices_for_cpu(self):
+        options = {"initial_device": torch.device("cuda:0")}
+        self.assertIs(self.nodes._apply_clip_device(options, "default"), options)
+        self.assertEqual(options["initial_device"], torch.device("cuda:0"))
+        self.assertNotIn("load_device", options)
+        self.assertNotIn("offload_device", options)
+
+        options = self.nodes._apply_clip_device(options, "cpu")
+        self.assertEqual(options["initial_device"], torch.device("cpu"))
+        self.assertEqual(options["load_device"], torch.device("cpu"))
+        self.assertEqual(options["offload_device"], torch.device("cpu"))
+
+    def test_legacy_load_patcher_forwards_device_to_model_options(self):
+        for device, expects_cpu in (("default", False), ("cpu", True)):
+            with self.subTest(device=device):
+                original_patcher = SimpleNamespace(name="original")
+                cloned_patcher = SimpleNamespace(name="cloned")
+                clip = SimpleNamespace(patcher=original_patcher)
+                with ExitStack() as stack:
+                    stack.enter_context(
+                        mock.patch.object(
+                            self.nodes.folder_paths,
+                            "get_folder_paths",
+                            return_value=[],
+                        )
+                    )
+                    stack.enter_context(
+                        mock.patch.object(
+                            self.nodes.comfy.model_management,
+                            "text_encoder_offload_device",
+                            return_value=torch.device("cuda:0"),
+                        )
+                    )
+                    load = stack.enter_context(
+                        mock.patch.object(
+                            self.nodes.comfy.sd,
+                            "load_text_encoder_state_dicts",
+                            return_value=clip,
+                        )
+                    )
+                    clone = stack.enter_context(
+                        mock.patch.object(
+                            self.nodes.GGUFModelPatcher,
+                            "clone",
+                            return_value=cloned_patcher,
+                        )
+                    )
+                    result = self.nodes.CLIPLoaderGGUF().load_patcher(
+                        ["clip.gguf"],
+                        self.nodes.comfy.sd.CLIPType.STABLE_DIFFUSION,
+                        [{}],
+                        device=device,
+                    )
+                self.assertIs(result, clip)
+                self.assertIs(result.patcher, cloned_patcher)
+                clone.assert_called_once_with(original_patcher)
+                options = load.call_args.kwargs["model_options"]
+                self.assertIs(options["custom_operations"], self.nodes.GGMLOps)
+                if expects_cpu:
+                    self.assertEqual(options["initial_device"], torch.device("cpu"))
+                    self.assertEqual(options["load_device"], torch.device("cpu"))
+                    self.assertEqual(options["offload_device"], torch.device("cpu"))
+                else:
+                    self.assertEqual(options["initial_device"], torch.device("cuda:0"))
+                    self.assertNotIn("load_device", options)
+                    self.assertNotIn("offload_device", options)
+
+    def test_dynamic_load_forwards_device_to_model_options_and_cached_patcher(self):
+        for device, expects_cpu in (("default", False), ("cpu", True)):
+            with self.subTest(device=device):
+                original_patcher = SimpleNamespace(name="original")
+                cloned_patcher = SimpleNamespace(name="cloned", cached_patcher_init=None)
+                clip = SimpleNamespace(patcher=original_patcher)
+                progress = mock.Mock()
+                progress.callback_for.return_value = None
+                clip_type = self.nodes.comfy.sd.CLIPType.STABLE_DIFFUSION
+                with ExitStack() as stack:
+                    stack.enter_context(
+                        mock.patch.object(
+                            self.nodes.folder_paths,
+                            "get_folder_paths",
+                            return_value=[],
+                        )
+                    )
+                    stack.enter_context(
+                        mock.patch.object(
+                            self.nodes, "GGUFLoadProgress", return_value=progress
+                        )
+                    )
+                    stack.enter_context(
+                        mock.patch.object(
+                            self.nodes,
+                            "gguf_clip_loader",
+                            return_value=({}, {"arch_str": "llama"}),
+                        )
+                    )
+                    stack.enter_context(
+                        mock.patch.object(self.nodes, "_require_dynamic_vram")
+                    )
+                    stack.enter_context(
+                        mock.patch.object(
+                            self.nodes.comfy.model_management,
+                            "text_encoder_offload_device",
+                            return_value=torch.device("cuda:0"),
+                        )
+                    )
+                    load = stack.enter_context(
+                        mock.patch.object(
+                            self.nodes.comfy.sd,
+                            "load_text_encoder_state_dicts",
+                            return_value=clip,
+                        )
+                    )
+                    dynamic_clone = stack.enter_context(
+                        mock.patch.object(
+                            self.nodes,
+                            "_clone_as_dynamic_gguf_patcher",
+                            return_value=cloned_patcher,
+                        )
+                    )
+                    loaded, mmproj_names = self.nodes._load_dynamic_gguf_clip(
+                        ["clip.gguf"],
+                        clip_type,
+                        device=device,
+                    )
+                self.assertIs(loaded, clip)
+                self.assertEqual(mmproj_names, [""])
+                dynamic_clone.assert_called_once_with(original_patcher)
+                options = load.call_args.kwargs["model_options"]
+                if expects_cpu:
+                    self.assertEqual(options["initial_device"], torch.device("cpu"))
+                    self.assertEqual(options["load_device"], torch.device("cpu"))
+                    self.assertEqual(options["offload_device"], torch.device("cpu"))
+                else:
+                    self.assertEqual(options["initial_device"], torch.device("cuda:0"))
+                    self.assertNotIn("load_device", options)
+                    self.assertNotIn("offload_device", options)
+                factory, factory_args = loaded.patcher.cached_patcher_init
+                self.assertIs(factory.func, self.nodes._load_dynamic_gguf_clip_patcher)
+                self.assertEqual(factory.keywords["device"], device)
+                self.assertEqual(factory_args, (["clip.gguf"], clip_type, None))
+
+                reloaded_patcher = SimpleNamespace(name="reloaded")
+                with mock.patch.object(
+                    self.nodes,
+                    "_load_dynamic_gguf_clip",
+                    return_value=(SimpleNamespace(patcher=reloaded_patcher), []),
+                ) as reload:
+                    self.assertIs(factory(*factory_args), reloaded_patcher)
+                self.assertEqual(reload.call_args.kwargs["device"], device)
+
+    def test_clip_loaders_forward_device_to_load_patcher(self):
+        clip = SimpleNamespace(patcher=SimpleNamespace())
+        for node_id, count, type_kwargs in self.LEGACY_LOADERS:
+            for requested_device in (None, "cpu"):
+                expected_device = requested_device or "default"
+                with self.subTest(node=node_id, device=expected_device):
+                    with ExitStack() as stack:
+                        stack.enter_context(
+                            mock.patch.object(
+                                self.nodes,
+                                "_resolve_clip_path",
+                                side_effect=lambda name: name,
+                            )
+                        )
+                        stack.enter_context(
+                            mock.patch.object(
+                                self.nodes.CLIPLoaderGGUF,
+                                "load_data",
+                                return_value=([{}] * count, [""] * count),
+                            )
+                        )
+                        load_patcher = stack.enter_context(
+                            mock.patch.object(
+                                self.nodes.CLIPLoaderGGUF,
+                                "load_patcher",
+                                return_value=clip,
+                            )
+                        )
+                        kwargs = dict(type_kwargs)
+                        if requested_device is not None:
+                            kwargs["device"] = requested_device
+                        result = self.nodes.NODE_CLASS_MAPPINGS[node_id]().load_clip(
+                            *self._clip_names(count), **kwargs
+                        )
+                    self.assertIs(result[0], clip)
+                    self.assertEqual(load_patcher.call_args.kwargs["device"], expected_device)
+
+    def test_dynamic_clip_loaders_forward_device_to_dynamic_loader(self):
+        clip = SimpleNamespace(patcher=SimpleNamespace())
+        for node_id, count, type_kwargs in self.DYNAMIC_LOADERS:
+            for requested_device in (None, "cpu"):
+                expected_device = requested_device or "default"
+                with self.subTest(node=node_id, device=expected_device):
+                    with ExitStack() as stack:
+                        stack.enter_context(
+                            mock.patch.object(
+                                self.nodes,
+                                "_resolve_clip_path",
+                                side_effect=lambda name: name,
+                            )
+                        )
+                        dynamic = stack.enter_context(
+                            mock.patch.object(
+                                self.nodes,
+                                "_load_dynamic_gguf_clip",
+                                return_value=(clip, [""] * count),
+                            )
+                        )
+                        stack.enter_context(
+                            mock.patch.object(self.nodes, "GGUFLoadProgress")
+                        )
+                        kwargs = dict(type_kwargs)
+                        if requested_device is not None:
+                            kwargs["device"] = requested_device
+                        result = self.nodes.NODE_CLASS_MAPPINGS[node_id]().load_clip(
+                            *self._clip_names(count), **kwargs
+                        )
+                    self.assertIs(result[0], clip)
+                    self.assertEqual(dynamic.call_args.kwargs["device"], expected_device)
+
+
 class MmapReleaseTests(unittest.TestCase):
     def test_detach_from_mmap_copies_offloaded_ggml_tensors_on_the_cpu(self):
         nodes_module = nodes_factory()

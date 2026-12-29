@@ -7,6 +7,9 @@ Loads two text encoder files and returns one combined ComfyUI `CLIP` object.
 - **clip_name1**: First encoder file.
 - **clip_name2**: Second encoder file.
 - **type**: The model family required by the downstream diffusion model.
+- **device**: Optional. **default** uses ComfyUI's normal text-encoder device;
+  **cpu** sets the load and offload devices for the selected encoders to CPU.
+  Workflows that omit it keep the previous behavior.
 
 Files can be GGUF or compatible regular text-encoder checkpoints. Select the
 same pair and model type normally used by the equivalent built-in Dual CLIP
