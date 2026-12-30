@@ -1401,6 +1401,10 @@ def _load_dynamic_gguf_clip(
 ):
     if not disable_dynamic:
         _require_dynamic_vram()
+    if device == "cpu":
+        # CPU text encoders must use the static GGUF path so their GGUF-aware
+        # patcher retains LoRA patches on packed weights.
+        disable_dynamic = True
     mmproj_name = _resolve_mmproj_selection(mmproj_name)
     progress = progress or GGUFLoadProgress(clip_paths)
     clip_data = []

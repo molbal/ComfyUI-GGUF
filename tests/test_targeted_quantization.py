@@ -7113,7 +7113,7 @@ class ClipLoaderDeviceTests(unittest.TestCase):
                             self.nodes, "GGUFLoadProgress", return_value=progress
                         )
                     )
-                    stack.enter_context(
+                    gguf_loader = stack.enter_context(
                         mock.patch.object(
                             self.nodes,
                             "gguf_clip_loader",
@@ -7144,6 +7144,13 @@ class ClipLoaderDeviceTests(unittest.TestCase):
                             return_value=cloned_patcher,
                         )
                     )
+                    static_clone = stack.enter_context(
+                        mock.patch.object(
+                            self.nodes.GGUFModelPatcher,
+                            "clone",
+                            return_value=cloned_patcher,
+                        )
+                    )
                     loaded, mmproj_names = self.nodes._load_dynamic_gguf_clip(
                         ["clip.gguf"],
                         clip_type,
@@ -7151,14 +7158,23 @@ class ClipLoaderDeviceTests(unittest.TestCase):
                     )
                 self.assertIs(loaded, clip)
                 self.assertEqual(mmproj_names, [""])
-                dynamic_clone.assert_called_once_with(original_patcher)
+                self.assertEqual(gguf_loader.call_args.kwargs["dynamic"], not expects_cpu)
+                self.assertEqual(load.call_args.kwargs["disable_dynamic"], expects_cpu)
+                if expects_cpu:
+                    static_clone.assert_called_once_with(original_patcher)
+                    dynamic_clone.assert_not_called()
+                else:
+                    dynamic_clone.assert_called_once_with(original_patcher)
+                    static_clone.assert_not_called()
                 options = load.call_args.kwargs["model_options"]
                 if expects_cpu:
+                    self.assertIs(options["custom_operations"], self.nodes.GGMLOps)
                     self.assertEqual(options["initial_device"], torch.device("cpu"))
                     self.assertEqual(options["load_device"], torch.device("cpu"))
                     self.assertEqual(options["offload_device"], torch.device("cpu"))
                 else:
                     self.assertEqual(options["initial_device"], torch.device("cuda:0"))
+                    self.assertNotIn("custom_operations", options)
                     self.assertNotIn("load_device", options)
                     self.assertNotIn("offload_device", options)
                 factory, factory_args = loaded.patcher.cached_patcher_init
@@ -7264,7 +7280,7 @@ class ClipLoaderDeviceTests(unittest.TestCase):
             stack.enter_context(
                 mock.patch.object(self.nodes, "GGUFLoadProgress", return_value=progress)
             )
-            stack.enter_context(
+            gguf_loader = stack.enter_context(
                 mock.patch.object(
                     self.nodes,
                     "gguf_clip_loader",
@@ -7313,10 +7329,17 @@ class ClipLoaderDeviceTests(unittest.TestCase):
                     return_value=clip,
                 )
             )
-            stack.enter_context(
+            dynamic_clone = stack.enter_context(
                 mock.patch.object(
                     self.nodes,
                     "_clone_as_dynamic_gguf_patcher",
+                    return_value=cloned_patcher,
+                )
+            )
+            static_clone = stack.enter_context(
+                mock.patch.object(
+                    self.nodes.GGUFModelPatcher,
+                    "clone",
                     return_value=cloned_patcher,
                 )
             )
@@ -7326,20 +7349,32 @@ class ClipLoaderDeviceTests(unittest.TestCase):
                 enable_q8_native=True,
                 device=device,
             )
-        return loaded, load, materialize, probe
+        return SimpleNamespace(
+            loaded=loaded,
+            load=load,
+            materialize=materialize,
+            probe=probe,
+            gguf_loader=gguf_loader,
+            dynamic_clone=dynamic_clone,
+            static_clone=static_clone,
+        )
 
     def test_dynamic_qwen3vl_q8_cpu_request_skips_native_q8_and_preserves_cpu(self):
-        loaded, load, materialize, probe = self._load_qwen3vl_text_only(
+        result = self._load_qwen3vl_text_only(
             "cpu", ((torch.device("cuda:0"), (8, 6)), None)
         )
-        probe.assert_not_called()
-        materialize.assert_called_once()
-        options = load.call_args.kwargs["model_options"]
+        result.probe.assert_not_called()
+        result.materialize.assert_called_once()
+        self.assertFalse(result.gguf_loader.call_args.kwargs["dynamic"])
+        self.assertTrue(result.load.call_args.kwargs["disable_dynamic"])
+        result.static_clone.assert_called_once()
+        result.dynamic_clone.assert_not_called()
+        options = result.load.call_args.kwargs["model_options"]
         self.assertIs(options["custom_operations"], self.nodes.GGMLOps)
         self.assertEqual(options["initial_device"], torch.device("cpu"))
         self.assertEqual(options["load_device"], torch.device("cpu"))
         self.assertEqual(options["offload_device"], torch.device("cpu"))
-        factory, _ = loaded.patcher.cached_patcher_init
+        factory, _ = result.loaded.patcher.cached_patcher_init
         self.assertEqual(factory.keywords["device"], "cpu")
 
     def test_dynamic_qwen3vl_native_q8_keeps_requested_device_for_cached_rebuild(self):
@@ -7348,20 +7383,59 @@ class ClipLoaderDeviceTests(unittest.TestCase):
         with mock.patch.object(
             self.nodes, "get_gguf_q8_ops", return_value=q8_factory
         ) as q8_ops_factory:
-            loaded, load, materialize, probe = self._load_qwen3vl_text_only(
+            result = self._load_qwen3vl_text_only(
                 "default", ((torch.device("cuda:0"), (8, 6)), None)
             )
-        probe.assert_called_once_with()
-        materialize.assert_not_called()
+        result.probe.assert_called_once_with()
+        result.materialize.assert_not_called()
+        self.assertTrue(result.gguf_loader.call_args.kwargs["dynamic"])
+        self.assertFalse(result.load.call_args.kwargs["disable_dynamic"])
+        result.dynamic_clone.assert_called_once()
+        result.static_clone.assert_not_called()
         q8_ops_factory.assert_called_once_with(compute_dtype=torch.bfloat16)
         q8_factory.assert_called_once_with()
-        options = load.call_args.kwargs["model_options"]
+        options = result.load.call_args.kwargs["model_options"]
         self.assertIs(options["custom_operations"], q8_ops)
         self.assertEqual(options["initial_device"], torch.device("cuda:0"))
         self.assertNotIn("load_device", options)
         self.assertNotIn("offload_device", options)
-        factory, _ = loaded.patcher.cached_patcher_init
+        factory, _ = result.loaded.patcher.cached_patcher_init
         self.assertEqual(factory.keywords["device"], "default")
+
+    def test_gguf_cpu_lora_patch_updates_quantized_linear_weight(self):
+        ops_module = ops_module_factory()
+        packed = gguf.quants.quantize(
+            np.ones((4, 32), dtype=np.float32), gguf.GGMLQuantizationType.Q4_0
+        ).copy()
+        qweight = ops_module.GGMLTensor(
+            torch.from_numpy(packed),
+            tensor_type=gguf.GGMLQuantizationType.Q4_0,
+            tensor_shape=(4, 32),
+        )
+        layer = ops_module.GGMLOps().Linear(
+            32, 4, bias=False, device="cpu", dtype=torch.float16
+        )
+        layer.load_state_dict({"weight": qweight}, strict=False)
+        model = torch.nn.Module()
+        model.add_module("proj", layer)
+        patcher = self.nodes.GGUFModelPatcher(
+            model,
+            load_device=torch.device("cpu"),
+            offload_device=torch.device("cpu"),
+        )
+        inputs = torch.randn((2, 32), dtype=torch.float16)
+        with torch.no_grad():
+            base_output = layer(inputs).float()
+        diff = torch.full((4, 32), 0.25, dtype=torch.float16)
+        patcher.add_patches({"proj.weight": (diff,)}, 1.0)
+        patcher.patch_weight_to_device("proj.weight", device_to=torch.device("cpu"))
+
+        with torch.no_grad():
+            patched_output = layer(inputs).float()
+        base_weight = dequantize_tensor(qweight, torch.float16).float()
+        expected = torch.nn.functional.linear(inputs.float(), base_weight + 0.25)
+        self.assertTrue(torch.allclose(patched_output, expected, atol=1e-2, rtol=1e-2))
+        self.assertFalse(torch.allclose(patched_output, base_output, atol=1e-2, rtol=1e-2))
 
 
 class MmapReleaseTests(unittest.TestCase):
