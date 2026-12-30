@@ -7245,6 +7245,124 @@ class ClipLoaderDeviceTests(unittest.TestCase):
                     self.assertIs(result[0], clip)
                     self.assertEqual(dynamic.call_args.kwargs["device"], expected_device)
 
+    def _load_qwen3vl_text_only(self, device, native_probe):
+        original_patcher = SimpleNamespace(name="original")
+        cloned_patcher = SimpleNamespace(name="cloned", cached_patcher_init=None)
+        clip = SimpleNamespace(
+            patcher=original_patcher,
+            cond_stage_model=torch.nn.Module(),
+        )
+        progress = mock.Mock()
+        progress.callback_for.return_value = None
+        clip_type = self.nodes.comfy.sd.CLIPType.STABLE_DIFFUSION
+        with ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(
+                    self.nodes.folder_paths, "get_folder_paths", return_value=[]
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(self.nodes, "GGUFLoadProgress", return_value=progress)
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    self.nodes,
+                    "gguf_clip_loader",
+                    return_value=(
+                        {},
+                        {
+                            "arch_str": "qwen3vl",
+                            "qwen3vl_text_only": True,
+                            "gguf_quant_formats": frozenset({"int8_tensorwise"}),
+                        },
+                    ),
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(self.nodes, "_require_dynamic_vram")
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    self.nodes, "_qwen3vl_q8_layout_available", return_value=True
+                )
+            )
+            probe = stack.enter_context(
+                mock.patch.object(
+                    self.nodes, "_qwen3vl_native_q8_device", return_value=native_probe
+                )
+            )
+            materialize = stack.enter_context(
+                mock.patch.object(
+                    self.nodes, "materialize_int8_source_weights", return_value=1
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(self.nodes, "_prune_qwen3vl_vision")
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    self.nodes.comfy.model_management,
+                    "text_encoder_offload_device",
+                    return_value=torch.device("cuda:0"),
+                )
+            )
+            load = stack.enter_context(
+                mock.patch.object(
+                    self.nodes.comfy.sd,
+                    "load_text_encoder_state_dicts",
+                    return_value=clip,
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    self.nodes,
+                    "_clone_as_dynamic_gguf_patcher",
+                    return_value=cloned_patcher,
+                )
+            )
+            loaded, _ = self.nodes._load_dynamic_gguf_clip(
+                ["qwen3vl-q8.gguf"],
+                clip_type,
+                enable_q8_native=True,
+                device=device,
+            )
+        return loaded, load, materialize, probe
+
+    def test_dynamic_qwen3vl_q8_cpu_request_skips_native_q8_and_preserves_cpu(self):
+        loaded, load, materialize, probe = self._load_qwen3vl_text_only(
+            "cpu", ((torch.device("cuda:0"), (8, 6)), None)
+        )
+        probe.assert_not_called()
+        materialize.assert_called_once()
+        options = load.call_args.kwargs["model_options"]
+        self.assertIs(options["custom_operations"], self.nodes.GGMLOps)
+        self.assertEqual(options["initial_device"], torch.device("cpu"))
+        self.assertEqual(options["load_device"], torch.device("cpu"))
+        self.assertEqual(options["offload_device"], torch.device("cpu"))
+        factory, _ = loaded.patcher.cached_patcher_init
+        self.assertEqual(factory.keywords["device"], "cpu")
+
+    def test_dynamic_qwen3vl_native_q8_keeps_requested_device_for_cached_rebuild(self):
+        q8_ops = SimpleNamespace(name="q8-ops")
+        q8_factory = mock.Mock(return_value=q8_ops)
+        with mock.patch.object(
+            self.nodes, "get_gguf_q8_ops", return_value=q8_factory
+        ) as q8_ops_factory:
+            loaded, load, materialize, probe = self._load_qwen3vl_text_only(
+                "default", ((torch.device("cuda:0"), (8, 6)), None)
+            )
+        probe.assert_called_once_with()
+        materialize.assert_not_called()
+        q8_ops_factory.assert_called_once_with(compute_dtype=torch.bfloat16)
+        q8_factory.assert_called_once_with()
+        options = load.call_args.kwargs["model_options"]
+        self.assertIs(options["custom_operations"], q8_ops)
+        self.assertEqual(options["initial_device"], torch.device("cuda:0"))
+        self.assertNotIn("load_device", options)
+        self.assertNotIn("offload_device", options)
+        factory, _ = loaded.patcher.cached_patcher_init
+        self.assertEqual(factory.keywords["device"], "default")
+
 
 class MmapReleaseTests(unittest.TestCase):
     def test_detach_from_mmap_copies_offloaded_ggml_tensors_on_the_cpu(self):

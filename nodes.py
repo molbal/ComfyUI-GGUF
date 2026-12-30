@@ -1431,6 +1431,8 @@ def _load_dynamic_gguf_clip(
                 qwen3vl_text_only = True
                 if not _qwen3vl_q8_layout_available():
                     qwen3vl_native_reason = "ComfyUI TensorWiseINT8 layout is unavailable"
+                elif device == "cpu":
+                    qwen3vl_native_reason = "CPU device was requested"
                 elif enable_q8_native and not disable_dynamic:
                     qwen3vl_native_device, qwen3vl_native_reason = _qwen3vl_native_q8_device()
                 else:
@@ -1450,11 +1452,11 @@ def _load_dynamic_gguf_clip(
                         restored,
                     )
                 else:
-                    device, capability = qwen3vl_native_device
+                    native_device, capability = qwen3vl_native_device
                     logging.info(
                         "Qwen3-VL text-only Q8_CR: selecting native TensorWiseINT8 ConvRot on %s "
                         "(compute capability %d.%d).",
-                        device,
+                        native_device,
                         capability[0],
                         capability[1],
                     )
