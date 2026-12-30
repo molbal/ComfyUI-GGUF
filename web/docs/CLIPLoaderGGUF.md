@@ -8,6 +8,9 @@ Loads one text encoder from a GGUF model file and returns a ComfyUI `CLIP`.
   `models/text_encoders`. Regular compatible checkpoint files are also listed.
 - **type**: Select the model family expected by the workflow, such as
   `stable_diffusion`, `sd3`, or `krea2`.
+- **device**: Optional. **default** uses ComfyUI's normal text-encoder device;
+  **cpu** sets the load and offload devices to CPU. Workflows that omit it keep
+  the previous behavior.
 
 ## Vision projector (mmproj)
 

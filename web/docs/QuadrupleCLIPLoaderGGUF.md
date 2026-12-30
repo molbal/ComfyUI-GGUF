@@ -8,6 +8,9 @@ Loads four text encoder files and returns one combined ComfyUI `CLIP` object.
 - **clip_name2**
 - **clip_name3**
 - **clip_name4**
+- **device**: Optional. **default** uses ComfyUI's normal text-encoder device;
+  **cpu** sets the load and offload devices for the selected encoders to CPU.
+  Workflows that omit it keep the previous behavior.
 
 Each input accepts a GGUF text encoder or a compatible regular checkpoint.
 The default model type is `stable_diffusion`.

@@ -7,6 +7,9 @@ Loads three text encoder files and returns one combined ComfyUI `CLIP` object.
 - **clip_name1**
 - **clip_name2**
 - **clip_name3**
+- **device**: Optional. **default** uses ComfyUI's normal text-encoder device;
+  **cpu** sets the load and offload devices for the selected encoders to CPU.
+  Workflows that omit it keep the previous behavior.
 
 Each input accepts a GGUF text encoder or a compatible regular checkpoint.
 This node uses the `sd3` model type by default.

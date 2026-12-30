@@ -4,6 +4,12 @@ Loads four text encoders through ComfyUI's DynamicVRAM path.
 
 Use this node when DynamicVRAM is enabled and your workflow requires four CLIP/text-encoder inputs.
 
+## Parameters
+
+- **device**: Optional. **default** uses ComfyUI's normal text-encoder device;
+  **cpu** sets the load and offload devices for the selected encoders to CPU.
+  Workflows that omit it keep the previous behavior.
+
 ## Vision projector (mmproj)
 
 - **mmproj_name**: Optional. **Auto** (default) matches a `mmproj-*.gguf` sidecar
