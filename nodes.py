@@ -1203,6 +1203,46 @@ def _apply_clip_device(model_options, device):
     return model_options
 
 
+def _materialize_static_clip_weights(clip_data, clip_paths):
+    """Make custom-quantized CLIP state dicts usable with the static GGMLOps path."""
+    for path, state_dict in zip(clip_paths, clip_data):
+        has_int8_tensorwise = False
+        for key, value in state_dict.items():
+            if key != "comfy_quant" and not key.endswith(".comfy_quant"):
+                continue
+            if not isinstance(value, torch.Tensor) or value.dtype != torch.uint8:
+                raise ValueError(
+                    f"Quantization metadata {key!r} in {path!r} must be a uint8 JSON tensor."
+                )
+            try:
+                quant_conf = json.loads(
+                    bytes(value.detach().cpu().tolist()).decode("utf-8")
+                )
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+                raise ValueError(
+                    f"Quantization metadata {key!r} in {path!r} is invalid JSON."
+                ) from error
+            if not isinstance(quant_conf, dict):
+                raise ValueError(
+                    f"Quantization metadata {key!r} in {path!r} must be a JSON object."
+                )
+            quant_format = quant_conf.get("format")
+            if quant_format != "int8_tensorwise":
+                raise ValueError(
+                    f"Unsupported comfy_quant format {quant_format!r} for the static GGUF CLIP "
+                    f"path of {path!r} ({key}); only int8_tensorwise weights are supported."
+                )
+            has_int8_tensorwise = True
+        if not has_int8_tensorwise:
+            continue
+        restored = materialize_int8_source_weights(state_dict)
+        if restored == 0:
+            raise ValueError(
+                f"Quantization metadata in {path!r} declares int8_tensorwise weights, "
+                "but no int8 source weights were found."
+            )
+
+
 class CLIPLoaderGGUF:
     @classmethod
     def INPUT_TYPES(s):
@@ -1468,6 +1508,9 @@ def _load_dynamic_gguf_clip(
             clip_data.append(comfy.utils.load_torch_file(path, safe_load=True))
             mmproj_names.append("")
         progress.complete_file(path)
+
+    if disable_dynamic:
+        _materialize_static_clip_weights(clip_data, clip_paths)
 
     model_options = _apply_clip_device({
         "initial_device": comfy.model_management.text_encoder_offload_device(),

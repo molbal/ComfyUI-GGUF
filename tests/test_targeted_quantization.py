@@ -7261,12 +7261,24 @@ class ClipLoaderDeviceTests(unittest.TestCase):
                     self.assertIs(result[0], clip)
                     self.assertEqual(dynamic.call_args.kwargs["device"], expected_device)
 
+    @staticmethod
+    def _quantized_clip_state_dict(fmt="int8_tensorwise", prefix="proj"):
+        metadata = json.dumps({"format": fmt}).encode("utf-8")
+        return {
+            f"{prefix}.weight": torch.tensor([[2, -4], [6, 8]], dtype=torch.int8),
+            f"{prefix}.weight_scale": torch.tensor([0.5, 0.25]),
+            f"{prefix}.comfy_quant": torch.tensor(list(metadata), dtype=torch.uint8),
+        }
+
     def _load_qwen3vl_text_only(self, device, native_probe):
         original_patcher = SimpleNamespace(name="original")
         cloned_patcher = SimpleNamespace(name="cloned", cached_patcher_init=None)
         clip = SimpleNamespace(
             patcher=original_patcher,
             cond_stage_model=torch.nn.Module(),
+        )
+        state_dict = self._quantized_clip_state_dict(
+            "int8_tensorwise", prefix="qwen3vl"
         )
         progress = mock.Mock()
         progress.callback_for.return_value = None
@@ -7285,7 +7297,7 @@ class ClipLoaderDeviceTests(unittest.TestCase):
                     self.nodes,
                     "gguf_clip_loader",
                     return_value=(
-                        {},
+                        state_dict,
                         {
                             "arch_str": "qwen3vl",
                             "qwen3vl_text_only": True,
@@ -7305,11 +7317,6 @@ class ClipLoaderDeviceTests(unittest.TestCase):
             probe = stack.enter_context(
                 mock.patch.object(
                     self.nodes, "_qwen3vl_native_q8_device", return_value=native_probe
-                )
-            )
-            materialize = stack.enter_context(
-                mock.patch.object(
-                    self.nodes, "materialize_int8_source_weights", return_value=1
                 )
             )
             stack.enter_context(
@@ -7352,11 +7359,11 @@ class ClipLoaderDeviceTests(unittest.TestCase):
         return SimpleNamespace(
             loaded=loaded,
             load=load,
-            materialize=materialize,
             probe=probe,
             gguf_loader=gguf_loader,
             dynamic_clone=dynamic_clone,
             static_clone=static_clone,
+            state_dict=state_dict,
         )
 
     def test_dynamic_qwen3vl_q8_cpu_request_skips_native_q8_and_preserves_cpu(self):
@@ -7364,11 +7371,19 @@ class ClipLoaderDeviceTests(unittest.TestCase):
             "cpu", ((torch.device("cuda:0"), (8, 6)), None)
         )
         result.probe.assert_not_called()
-        result.materialize.assert_called_once()
         self.assertFalse(result.gguf_loader.call_args.kwargs["dynamic"])
         self.assertTrue(result.load.call_args.kwargs["disable_dynamic"])
         result.static_clone.assert_called_once()
         result.dynamic_clone.assert_not_called()
+        loaded_state = result.load.call_args.kwargs["state_dicts"][0]
+        self.assertTrue(
+            torch.equal(
+                loaded_state["qwen3vl.weight"],
+                torch.tensor([[1.0, -2.0], [1.5, 2.0]], dtype=torch.float16),
+            )
+        )
+        self.assertNotIn("qwen3vl.weight_scale", loaded_state)
+        self.assertNotIn("qwen3vl.comfy_quant", loaded_state)
         options = result.load.call_args.kwargs["model_options"]
         self.assertIs(options["custom_operations"], self.nodes.GGMLOps)
         self.assertEqual(options["initial_device"], torch.device("cpu"))
@@ -7387,13 +7402,16 @@ class ClipLoaderDeviceTests(unittest.TestCase):
                 "default", ((torch.device("cuda:0"), (8, 6)), None)
             )
         result.probe.assert_called_once_with()
-        result.materialize.assert_not_called()
         self.assertTrue(result.gguf_loader.call_args.kwargs["dynamic"])
         self.assertFalse(result.load.call_args.kwargs["disable_dynamic"])
         result.dynamic_clone.assert_called_once()
         result.static_clone.assert_not_called()
         q8_ops_factory.assert_called_once_with(compute_dtype=torch.bfloat16)
         q8_factory.assert_called_once_with()
+        loaded_state = result.load.call_args.kwargs["state_dicts"][0]
+        self.assertEqual(loaded_state["qwen3vl.weight"].dtype, torch.int8)
+        self.assertIn("qwen3vl.weight_scale", loaded_state)
+        self.assertIn("qwen3vl.comfy_quant", loaded_state)
         options = result.load.call_args.kwargs["model_options"]
         self.assertIs(options["custom_operations"], q8_ops)
         self.assertEqual(options["initial_device"], torch.device("cuda:0"))
@@ -7401,6 +7419,140 @@ class ClipLoaderDeviceTests(unittest.TestCase):
         self.assertNotIn("offload_device", options)
         factory, _ = result.loaded.patcher.cached_patcher_init
         self.assertEqual(factory.keywords["device"], "default")
+
+    def test_dynamic_cpu_materializes_int8_tensorwise_clip_weights(self):
+        for path in ("clip.gguf", "clip.safetensors"):
+            with self.subTest(path=path):
+                state_dict = self._quantized_clip_state_dict("int8_tensorwise")
+                original_patcher = SimpleNamespace(name="original")
+                cloned_patcher = SimpleNamespace(name="cloned", cached_patcher_init=None)
+                clip = SimpleNamespace(patcher=original_patcher)
+                progress = mock.Mock()
+                progress.callback_for.return_value = None
+                clip_type = self.nodes.comfy.sd.CLIPType.STABLE_DIFFUSION
+                with ExitStack() as stack:
+                    stack.enter_context(
+                        mock.patch.object(
+                            self.nodes.folder_paths,
+                            "get_folder_paths",
+                            return_value=[],
+                        )
+                    )
+                    stack.enter_context(
+                        mock.patch.object(
+                            self.nodes, "GGUFLoadProgress", return_value=progress
+                        )
+                    )
+                    if path.endswith(".gguf"):
+                        stack.enter_context(
+                            mock.patch.object(
+                                self.nodes,
+                                "gguf_clip_loader",
+                                return_value=(state_dict, {"arch_str": "qwen3"}),
+                            )
+                        )
+                    else:
+                        stack.enter_context(
+                            mock.patch.object(
+                                self.nodes.comfy.utils,
+                                "load_torch_file",
+                                return_value=state_dict,
+                            )
+                        )
+                    stack.enter_context(
+                        mock.patch.object(self.nodes, "_require_dynamic_vram")
+                    )
+                    stack.enter_context(
+                        mock.patch.object(
+                            self.nodes.comfy.model_management,
+                            "text_encoder_offload_device",
+                            return_value=torch.device("cuda:0"),
+                        )
+                    )
+                    load = stack.enter_context(
+                        mock.patch.object(
+                            self.nodes.comfy.sd,
+                            "load_text_encoder_state_dicts",
+                            return_value=clip,
+                        )
+                    )
+                    dynamic_clone = stack.enter_context(
+                        mock.patch.object(
+                            self.nodes,
+                            "_clone_as_dynamic_gguf_patcher",
+                            return_value=cloned_patcher,
+                        )
+                    )
+                    static_clone = stack.enter_context(
+                        mock.patch.object(
+                            self.nodes.GGUFModelPatcher,
+                            "clone",
+                            return_value=cloned_patcher,
+                        )
+                    )
+                    loaded, mmproj_names = self.nodes._load_dynamic_gguf_clip(
+                        [path], clip_type, device="cpu"
+                    )
+                self.assertIs(loaded, clip)
+                self.assertEqual(mmproj_names, [""])
+                static_clone.assert_called_once_with(original_patcher)
+                dynamic_clone.assert_not_called()
+                self.assertTrue(load.call_args.kwargs["disable_dynamic"])
+                loaded_state = load.call_args.kwargs["state_dicts"][0]
+                self.assertTrue(
+                    torch.equal(
+                        loaded_state["proj.weight"],
+                        torch.tensor([[1.0, -2.0], [1.5, 2.0]], dtype=torch.float16),
+                    )
+                )
+                self.assertNotIn("proj.weight_scale", loaded_state)
+                self.assertNotIn("proj.comfy_quant", loaded_state)
+                options = load.call_args.kwargs["model_options"]
+                self.assertIs(options["custom_operations"], self.nodes.GGMLOps)
+                self.assertEqual(options["load_device"], torch.device("cpu"))
+                factory, _ = loaded.patcher.cached_patcher_init
+                self.assertEqual(factory.keywords["device"], "cpu")
+
+    def test_dynamic_cpu_rejects_unsupported_clip_quantization_formats(self):
+        clip_type = self.nodes.comfy.sd.CLIPType.STABLE_DIFFUSION
+        for path in ("clip.gguf", "clip.safetensors"):
+            for fmt in ("float8_e4m3fn", "int4_cr"):
+                with self.subTest(path=path, fmt=fmt):
+                    state_dict = self._quantized_clip_state_dict(fmt)
+                    progress = mock.Mock()
+                    progress.callback_for.return_value = None
+                    with ExitStack() as stack:
+                        stack.enter_context(
+                            mock.patch.object(
+                                self.nodes, "GGUFLoadProgress", return_value=progress
+                            )
+                        )
+                        if path.endswith(".gguf"):
+                            stack.enter_context(
+                                mock.patch.object(
+                                    self.nodes,
+                                    "gguf_clip_loader",
+                                    return_value=(state_dict, {"arch_str": "qwen3"}),
+                                )
+                            )
+                        else:
+                            stack.enter_context(
+                                mock.patch.object(
+                                    self.nodes.comfy.utils,
+                                    "load_torch_file",
+                                    return_value=state_dict,
+                                )
+                            )
+                        stack.enter_context(
+                            mock.patch.object(self.nodes, "_require_dynamic_vram")
+                        )
+                        with self.assertRaisesRegex(
+                            ValueError,
+                            f"Unsupported comfy_quant format '{fmt}' for the static GGUF CLIP",
+                        ):
+                            self.nodes._load_dynamic_gguf_clip(
+                                [path], clip_type, device="cpu"
+                            )
 
     def test_gguf_cpu_lora_patch_updates_quantized_linear_weight(self):
         ops_module = ops_module_factory()
